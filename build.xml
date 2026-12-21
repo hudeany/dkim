@@ -92,7 +92,7 @@
 		<get src="https://repo1.maven.org/maven2/org/apiguardian/apiguardian-api/${apiguardian.version}/apiguardian-api-${apiguardian.version}.jar" dest="lib_test/" />
 
 		<!-- JaCoCo Ant tasks including the agent. Separate directory, so it is not part of the test classpath -->
-		<property name="jacoco.version" value="0.8.15" />
+		<property name="jacoco.version" value="0.8.16" />
 		<mkdir dir="lib_coverage/" />
 		<delete includeEmptyDirs="true">
 			<fileset dir="lib_coverage/">
