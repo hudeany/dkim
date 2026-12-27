@@ -4,7 +4,6 @@ import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-import java.security.Signature;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
@@ -36,7 +35,7 @@ import jakarta.mail.internet.InternetAddress;
 import jakarta.mail.internet.MimeMessage;
 
 /**
- * DKIM helper methods: verification of DKIM signatures (RFC 6376, algorithm rsa-sha256), canonicalization, retrieval and caching of the public keys from DNS.
+ * DKIM helper methods: verification of DKIM signatures (RFC 6376 and RFC 8463, see {@link DkimAlgorithm}), canonicalization, retrieval and caching of the public keys from DNS.
  * <p>
  * A message may have several DKIM signatures, which are verified independently. By default, a message is valid, if at least one signature is valid and its signing domain (d=)
  * matches the domain of the From header, as used by DMARC (see {@link DomainAlignment}).
@@ -50,11 +49,11 @@ public final class DkimUtilities {
 	}
 
 	/**
-	 * The supported signature algorithm (a=).
+	 * The signature algorithm for RSA keys (a=). See {@link DkimAlgorithm} for all supported algorithms.
 	 */
 	public static final String ALLOWED_DKIM_SIGNATURE_ALGORITHM_CODE = "rsa-sha256";
 	/**
-	 * JCA name of the signature algorithm.
+	 * JCA name of the signature algorithm for RSA keys.
 	 */
 	public static final String SIGNATURE_ALGORITHM_NAME = "SHA256withRSA";
 	/**
@@ -750,7 +749,9 @@ public final class DkimUtilities {
 		final String dkimSignatureAlgorithm = signatureValues.get("a");
 		if (Utilities.isBlank(dkimSignatureAlgorithm)) {
 			throw new Exception("DKIM signature is missing the mandatory algorithm(a) value");
-		} else if (!ALLOWED_DKIM_SIGNATURE_ALGORITHM_CODE.equalsIgnoreCase(dkimSignatureAlgorithm)) {
+		}
+		final DkimAlgorithm algorithm = DkimAlgorithm.getByCode(dkimSignatureAlgorithm);
+		if (algorithm == null) {
 			throw new Exception("DKIM signature used an unsupported algorithm: " + dkimSignatureAlgorithm);
 		}
 
@@ -830,6 +831,9 @@ public final class DkimUtilities {
 		} catch (final Exception e) {
 			throw new Exception("Error while acquiring DKIM key from domain '" + dkimSignatureDomain + "' (selector: " + selector + "): " + e.getMessage(), e);
 		}
+		if (domainKey.getAlgorithm() != algorithm) {
+			throw new Exception("DKIM signature algorithm '" + dkimSignatureAlgorithm + "' does not match the type '" + domainKey.getAlgorithm().getKeyType() + "' of the DKIM key");
+		}
 		final String keyFlags = domainKey.getTags().get('t');
 		if (keyFlags != null && identityDomain != null && Arrays.asList(removeWhitespace(keyFlags).split(":")).contains("s") && !identityDomain.equalsIgnoreCase(dkimSignatureDomain)) {
 			throw new Exception("DKIM key does not allow subdomains in the identity(i) value (t=s)");
@@ -879,16 +883,13 @@ public final class DkimUtilities {
 		// The DKIM-Signature header itself is signed with an empty value of the "b=" tag, wherever this tag is placed
 		serializedHeaderData.append(canonicalizeHeaderLine(useRelaxedHeaderCanonicalization, removeSignatureValue(dkimSignatureHeaderLine)));
 
-		final Signature signature = Signature.getInstance(SIGNATURE_ALGORITHM_NAME);
-		signature.initVerify(domainKey.getPublicKey());
-		signature.update(serializedHeaderData.toString().getBytes(StandardCharsets.UTF_8));
 		final byte[] signatureBytes;
 		try {
 			signatureBytes = Base64.getDecoder().decode(dkimSignatureBytesBase64);
 		} catch (final IllegalArgumentException e) {
 			throw new Exception("DKIM signature has an invalid dkimSignatureBytes(b) value", e);
 		}
-		if (!signature.verify(signatureBytes)) {
+		if (!algorithm.verify(domainKey.getPublicKey(), serializedHeaderData.toString(), signatureBytes)) {
 			throw new Exception("DKIM signature does not match the signed header data");
 		}
 	}

@@ -1,13 +1,10 @@
 package de.soderer.dkim;
 
-import java.nio.charset.StandardCharsets;
-import java.security.InvalidKeyException;
+import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
 import java.security.NoSuchAlgorithmException;
 import java.security.PrivateKey;
 import java.security.PublicKey;
-import java.security.Signature;
-import java.security.SignatureException;
 import java.security.interfaces.RSAPublicKey;
 import java.security.spec.InvalidKeySpecException;
 import java.security.spec.X509EncodedKeySpec;
@@ -41,6 +38,15 @@ public final class DomainKey {
 	private static final String TEST_DATA = "DKIM key compatibility check \u00e4\u00f6\u00fc\u00df";
 
 	/**
+	 * ASN.1 header of an Ed25519 public key (X.509 SubjectPublicKeyInfo). Key records only contain the key data following it.
+	 */
+	private static final byte[] ED25519_PUBLIC_KEY_HEADER = { 0x30, 0x2A, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x03, 0x21, 0x00 };
+	/**
+	 * Length of the key data of an Ed25519 public key in bytes.
+	 */
+	private static final int ED25519_PUBLIC_KEY_LENGTH = 32;
+
+	/**
 	 * Time of creation in milliseconds, used for the cache time to live.
 	 */
 	private final long timestamp;
@@ -48,6 +54,10 @@ public final class DomainKey {
 	 * Pattern of allowed local parts of the identity (g=, from the former DomainKeys specification).
 	 */
 	private final Pattern granularity;
+	/**
+	 * The signature algorithm, the key is used for (k=).
+	 */
+	private final DkimAlgorithm algorithm;
 	/**
 	 * The public key (p=).
 	 */
@@ -79,12 +89,12 @@ public final class DomainKey {
 		final String granularityTagValue = getTagValue('g', "*");
 		granularity = getGranularityPattern(granularityTagValue);
 
-		final String keyTypeTagValue = getTagValue('k', "rsa");
-		if (!"rsa".equalsIgnoreCase(keyTypeTagValue)) {
+		algorithm = DkimAlgorithm.getByKeyType(getTagValue('k', DkimAlgorithm.RSA_SHA256.getKeyType()));
+		if (algorithm == null) {
 			throw new Exception("Incompatible key type k=" + getTagValue('k') + ".");
 		}
 
-		// Acceptable hash algorithms (h=): if given, "sha256" must be included, because only rsa-sha256 is supported
+		// Acceptable hash algorithms (h=): if given, "sha256" must be included, because all supported algorithms use it
 		final String hashAlgorithmsTagValue = getTagValue('h');
 		if (hashAlgorithmsTagValue != null && !Arrays.asList(hashAlgorithmsTagValue.replaceAll("\\s+", "").toLowerCase(Locale.ROOT).split(":")).contains("sha256")) {
 			throw new Exception("Incompatible hash algorithms h=" + hashAlgorithmsTagValue + ".");
@@ -103,7 +113,7 @@ public final class DomainKey {
 			// RFC 6376: an empty value means that the key has been revoked
 			throw new Exception("DKIM public key (p=) has been revoked.");
 		}
-		publicKey = getPublicKey(publicKeyTagValue);
+		publicKey = getPublicKey(algorithm, publicKeyTagValue);
 		if (null == publicKey) {
 			throw new Exception("Incompatible public key p=" + getTagValue('p') + ".");
 		}
@@ -149,12 +159,41 @@ public final class DomainKey {
 	/**
 	 * Decodes the public key of the p= tag.
 	 *
+	 * @param algorithm the signature algorithm, the key is used for
 	 * @param publicKeyTagValue base64 encoded key data
 	 * @return the public key
 	 * @throws Exception if the key cannot be decoded
 	 */
-	private static PublicKey getPublicKey(final String publicKeyTagValue) throws Exception {
-		return getRsaPublicKey(publicKeyTagValue);
+	private static PublicKey getPublicKey(final DkimAlgorithm algorithm, final String publicKeyTagValue) throws Exception {
+		return algorithm == DkimAlgorithm.ED25519_SHA256 ? getEd25519PublicKey(publicKeyTagValue) : getRsaPublicKey(publicKeyTagValue);
+	}
+
+	/**
+	 * Decodes an Ed25519 public key (only the 32 bytes of key data, base64, RFC 8463, section 4).
+	 *
+	 * @param publicKeyTagValue base64 encoded key data
+	 * @return the Ed25519 public key
+	 * @throws Exception if the key cannot be decoded
+	 */
+	private static PublicKey getEd25519PublicKey(final String publicKeyTagValue) throws Exception {
+		final byte[] keyData;
+		try {
+			keyData = Base64.getDecoder().decode(publicKeyTagValue.replaceAll("\\s+", ""));
+		} catch (final IllegalArgumentException e) {
+			throw new Exception("The public key " + publicKeyTagValue + " couldn't be read.", e);
+		}
+		if (keyData.length != ED25519_PUBLIC_KEY_LENGTH) {
+			throw new Exception("The Ed25519 public key " + publicKeyTagValue + " has an invalid length of " + keyData.length + " bytes, expected are " + ED25519_PUBLIC_KEY_LENGTH + ".");
+		}
+		final byte[] encodedKey = Arrays.copyOf(ED25519_PUBLIC_KEY_HEADER, ED25519_PUBLIC_KEY_HEADER.length + ED25519_PUBLIC_KEY_LENGTH);
+		System.arraycopy(keyData, 0, encodedKey, ED25519_PUBLIC_KEY_HEADER.length, ED25519_PUBLIC_KEY_LENGTH);
+		try {
+			return KeyFactory.getInstance("Ed25519").generatePublic(new X509EncodedKeySpec(encodedKey));
+		} catch (final NoSuchAlgorithmException e) {
+			throw new Exception("Ed25519 algorithm not supported by JVM", e);
+		} catch (final InvalidKeySpecException e) {
+			throw new Exception("The public key " + publicKeyTagValue + " couldn't be decoded.", e);
+		}
 	}
 
 	/**
@@ -227,6 +266,15 @@ public final class DomainKey {
 	}
 
 	/**
+	 * Returns the signature algorithm, the key is used for (k=).
+	 *
+	 * @return the algorithm
+	 */
+	public DkimAlgorithm getAlgorithm() {
+		return algorithm;
+	}
+
+	/**
 	 * Returns the public key (p=).
 	 *
 	 * @return the public key
@@ -284,21 +332,19 @@ public final class DomainKey {
 	 * @throws Exception if the keys do not match
 	 */
 	private void checkKeyCompatibility(final PrivateKey privateKey) throws Exception {
+		final DkimAlgorithm privateKeyAlgorithm = DkimAlgorithm.getByKey(privateKey);
+		if (privateKeyAlgorithm != null && privateKeyAlgorithm != algorithm) {
+			throw new Exception("Incompatible private key and public key: private key type is " + privateKeyAlgorithm.getKeyType() + ", public key type is " + algorithm.getKeyType());
+		}
+
+		final boolean isCompatible;
 		try {
-			final Signature signingSignature = Signature.getInstance(DkimUtilities.SIGNATURE_ALGORITHM_NAME);
-			signingSignature.initSign(privateKey);
-			signingSignature.update(TEST_DATA.getBytes(StandardCharsets.UTF_8));
-			final byte[] signatureBytes = signingSignature.sign();
-
-			final Signature verifyingSignature = Signature.getInstance(DkimUtilities.SIGNATURE_ALGORITHM_NAME);
-			verifyingSignature.initVerify(publicKey);
-			verifyingSignature.update(TEST_DATA.getBytes(StandardCharsets.UTF_8));
-
-			if (!verifyingSignature.verify(signatureBytes)) {
-				throw new Exception("Incompatible private key and public key");
-			}
-		} catch (NoSuchAlgorithmException | InvalidKeyException | SignatureException e) {
+			isCompatible = algorithm.verify(publicKey, TEST_DATA, algorithm.sign(privateKey, TEST_DATA));
+		} catch (final GeneralSecurityException e) {
 			throw new Exception("Performing cryptography failed", e);
+		}
+		if (!isCompatible) {
+			throw new Exception("Incompatible private key and public key");
 		}
 	}
 }

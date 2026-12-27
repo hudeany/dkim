@@ -4,11 +4,11 @@
 
 **Creation and verification of DKIM email signatures (DomainKeys Identified Mail) in Java**
 
-Sign outgoing emails with DKIM (RFC 6376) and verify the DKIM signatures of received emails, based on Jakarta Mail. Signatures created by this library are verified by common mail servers and by independent implementations like dkimpy.
+Sign outgoing emails with DKIM (RFC 6376 and RFC 8463) and verify the DKIM signatures of received emails, based on Jakarta Mail. Signatures created by this library are verified by common mail servers and by independent implementations like dkimpy.
 
 ## Features
 
-- Signing with `rsa-sha256` and canonicalization `relaxed` or `simple` for header and body
+- Signing with `rsa-sha256` and `ed25519-sha256`, also with several keys at once, and canonicalization `relaxed` or `simple` for header and body
 - `DkimSignedMessage` as drop-in replacement for `MimeMessage`, signing happens automatically when the message is sent
 - Only the headers, which are actually written, are signed (e.g. `Bcc` is excluded when sending)
 - Optional signing identity (`i=`) and headers excluded from signing
@@ -20,7 +20,7 @@ Sign outgoing emails with DKIM (RFC 6376) and verify the DKIM signatures of rece
 
 ## Requirements
 
-- Java 11 or higher
+- Java 11 or higher. Ed25519 needs Java 15 or higher, or a registered security provider supporting it, e.g. Bouncy Castle
 - Jakarta Mail 2.x: API (`jakarta.mail:jakarta.mail-api`) and an implementation, e.g. [Eclipse Angus Mail](https://mvnrepository.com/artifact/org.eclipse.angus/angus-mail) (`org.eclipse.angus:angus-mail`)
 
 ## Maven
@@ -60,7 +60,7 @@ mail._domainkey.example.com.  IN TXT  "v=DKIM1; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQE
 final String pem = new String(Files.readAllBytes(Paths.get("dkim_private.pem")), StandardCharsets.US_ASCII)
 	.replaceAll("-----(BEGIN|END) PRIVATE KEY-----", "")
 	.replaceAll("\\s", "");
-final RSAPrivateKey privateKey = (RSAPrivateKey) KeyFactory.getInstance("RSA")
+final PrivateKey privateKey = KeyFactory.getInstance("RSA")
 	.generatePrivate(new PKCS8EncodedKeySpec(Base64.getDecoder().decode(pem)));
 
 final Properties properties = new Properties();
@@ -85,6 +85,28 @@ Transport.send(message);
 ```
 
 `DkimSignedMessage` is used like a normal `MimeMessage`, e.g. with multipart content and attachments. The signature is created when the message is written, so all parts must be added before sending.
+
+### Signing with Ed25519 additionally
+
+Ed25519 keys (RFC 8463) are much shorter than RSA keys, but not all mail receivers support them. So sign with both keys, each needs a selector of its own. A receiver ignores the signature it does not know.
+
+```bash
+openssl genpkey -algorithm ed25519 -out dkim_ed25519.pem
+
+# Public key for the DNS record: only the last 32 bytes, without the ASN.1 header
+openssl pkey -in dkim_ed25519.pem -pubout -outform DER | tail -c 32 | base64
+```
+
+```
+mail-ed._domainkey.example.com.  IN TXT  "v=DKIM1; k=ed25519; p=11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="
+```
+
+```java
+message.setDkimKeyData("example.com", "mail", rsaPrivateKey, null);
+message.addDkimKeyData("example.com", "mail-ed", ed25519PrivateKey, null);
+```
+
+The private key is loaded like above, but with `KeyFactory.getInstance("Ed25519")`.
 
 ### Checking the DKIM signature of a received email
 

@@ -5,12 +5,11 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
 import java.security.InvalidKeyException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.security.Signature;
-import java.security.SignatureException;
-import java.security.interfaces.RSAPrivateKey;
+import java.security.PrivateKey;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
@@ -22,19 +21,17 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Set;
 
 import de.soderer.dkim.utilities.IoUtilities;
 import de.soderer.dkim.utilities.Utilities;
-
-import java.util.Set;
-
 import jakarta.mail.MessagingException;
 import jakarta.mail.Session;
 import jakarta.mail.internet.MimeMessage;
 import jakarta.mail.internet.MimeUtility;
 
 /**
- * MimeMessage, which adds a DKIM signature (RFC 6376, algorithm rsa-sha256) when it is written.
+ * MimeMessage, which adds DKIM signatures (RFC 6376 and RFC 8463) when it is written.
  * <p>
  * Example:
  * <pre>
@@ -48,6 +45,13 @@ import jakarta.mail.internet.MimeUtility;
  * All header lines, which are written, are signed except the headers excluded by {@link #setExcludedHeaders(String...)}
  * and those in the ignore list of {@link #writeTo(OutputStream, String[])} (e.g. "Bcc"), which are not written.
  * Without DKIM key data the message is written unsigned.
+ * <p>
+ * RSA and Ed25519 keys are supported (see {@link DkimAlgorithm}). A message can be signed with several keys, each creates a signature of its own.
+ * An Ed25519 key should only be used in addition to an RSA key, because not all mail receivers support it:
+ * <pre>
+ * message.setDkimKeyData("example.com", "rsaSelector", rsaPrivateKey, null);
+ * message.addDkimKeyData("example.com", "ed25519Selector", ed25519PrivateKey, null);
+ * </pre>
  */
 public class DkimSignedMessage extends MimeMessage {
 	/**
@@ -56,26 +60,57 @@ public class DkimSignedMessage extends MimeMessage {
 	private static final int MAXIMUM_MESSAGE_HEADER_LENGTH = 67;
 
 	/**
+	 * Data for a single signature.
+	 */
+	private static final class DkimKeyData {
+		/**
+		 * Signing domain (d=).
+		 */
+		private final String domain;
+		/**
+		 * Key selector (s=).
+		 */
+		private final String selector;
+		/**
+		 * Private key for signing.
+		 */
+		private final PrivateKey privateKey;
+		/**
+		 * Signature algorithm of the private key.
+		 */
+		private final DkimAlgorithm algorithm;
+		/**
+		 * Signing identity (i=) or null.
+		 */
+		private final String identity;
+
+		/**
+		 * Creates the data.
+		 *
+		 * @param domain signing domain (d=)
+		 * @param selector key selector (s=)
+		 * @param privateKey private key for signing
+		 * @param algorithm signature algorithm of the private key
+		 * @param identity signing identity (i=) or null
+		 */
+		private DkimKeyData(final String domain, final String selector, final PrivateKey privateKey, final DkimAlgorithm algorithm, final String identity) {
+			this.domain = domain;
+			this.selector = selector;
+			this.privateKey = privateKey;
+			this.algorithm = algorithm;
+			this.identity = identity;
+		}
+	}
+
+	/**
 	 * Message-ID to use or null for a generated Message-ID.
 	 */
 	private String messageID = null;
 
 	/**
-	 * Signing domain (d=).
+	 * Data of the signatures to create, empty for unsigned messages.
 	 */
-	private String domain;
-	/**
-	 * Key selector (s=).
-	 */
-	private String selector;
-	/**
-	 * Private key for signing, or null for unsigned messages.
-	 */
-	private RSAPrivateKey privateRsaKey;
-	/**
-	 * Signing identity (i=) or null.
-	 */
-	private String identity;
+	private final List<DkimKeyData> dkimKeyDataList = new ArrayList<>();
 	/**
 	 * Whether headers are canonicalized "relaxed" instead of "simple".
 	 */
@@ -127,15 +162,82 @@ public class DkimSignedMessage extends MimeMessage {
 	}
 
 	/**
-	 * Sets the data for the DKIM signature. Without this data the message is written unsigned.
+	 * Sets the data for the DKIM signature and replaces all data set before. Without this data the message is written unsigned.
+	 * Use {@link #addDkimKeyData(String, String, PrivateKey, String)} to create further signatures with other keys.
 	 *
 	 * @param domain signing domain (d=), the domain of the DNS record "selector._domainkey.domain" with the public key
 	 * @param selector key selector (s=)
-	 * @param privateRsaKey RSA private key matching the public key in DNS
+	 * @param privateKey RSA or Ed25519 private key matching the public key in DNS
 	 * @param identity signing identity (i=), e.g. "user@example.com", which must be in the signing domain or one of its subdomains, or null
 	 * @throws Exception if a value is missing or invalid
 	 */
-	public void setDkimKeyData(final String domain, final String selector, final RSAPrivateKey privateRsaKey, final String identity) throws Exception {
+	public void setDkimKeyData(final String domain, final String selector, final PrivateKey privateKey, final String identity) throws Exception {
+		final DkimKeyData dkimKeyData = createDkimKeyData(domain, selector, privateKey, identity);
+		dkimKeyDataList.clear();
+		dkimKeyDataList.add(dkimKeyData);
+	}
+
+	/**
+	 * Sets the data for the DKIM signature and returns this object for method chaining.
+	 *
+	 * @param newDomain signing domain (d=)
+	 * @param newSelector key selector (s=)
+	 * @param newPrivateKey RSA or Ed25519 private key matching the public key in DNS
+	 * @param newIdentity signing identity (i=) or null
+	 * @return this object
+	 * @throws Exception if a value is missing or invalid
+	 */
+	public DkimSignedMessage withDkimKeyData(final String newDomain, final String newSelector, final PrivateKey newPrivateKey, final String newIdentity) throws Exception {
+		setDkimKeyData(newDomain, newSelector, newPrivateKey, newIdentity);
+		return this;
+	}
+
+	/**
+	 * Adds the data for a further DKIM signature, e.g. with an Ed25519 key in addition to an RSA key.
+	 * Each key needs a DNS record with a selector of its own.
+	 *
+	 * @param domain signing domain (d=)
+	 * @param selector key selector (s=)
+	 * @param privateKey RSA or Ed25519 private key matching the public key in DNS
+	 * @param identity signing identity (i=) or null
+	 * @throws Exception if a value is missing or invalid, or the domain and selector are already used by another signature of this message
+	 */
+	public void addDkimKeyData(final String domain, final String selector, final PrivateKey privateKey, final String identity) throws Exception {
+		final DkimKeyData dkimKeyData = createDkimKeyData(domain, selector, privateKey, identity);
+		for (final DkimKeyData existingDkimKeyData : dkimKeyDataList) {
+			if (existingDkimKeyData.domain.equalsIgnoreCase(domain) && existingDkimKeyData.selector.equalsIgnoreCase(selector)) {
+				throw new Exception("DKIM key selector '" + selector + "' is already used for domain '" + domain + "'");
+			}
+		}
+		dkimKeyDataList.add(dkimKeyData);
+	}
+
+	/**
+	 * Adds the data for a further DKIM signature and returns this object for method chaining.
+	 *
+	 * @param newDomain signing domain (d=)
+	 * @param newSelector key selector (s=)
+	 * @param newPrivateKey RSA or Ed25519 private key matching the public key in DNS
+	 * @param newIdentity signing identity (i=) or null
+	 * @return this object
+	 * @throws Exception if a value is missing or invalid, or the domain and selector are already used by another signature of this message
+	 */
+	public DkimSignedMessage withAdditionalDkimKeyData(final String newDomain, final String newSelector, final PrivateKey newPrivateKey, final String newIdentity) throws Exception {
+		addDkimKeyData(newDomain, newSelector, newPrivateKey, newIdentity);
+		return this;
+	}
+
+	/**
+	 * Checks the data for a signature.
+	 *
+	 * @param domain signing domain (d=)
+	 * @param selector key selector (s=)
+	 * @param privateKey private key
+	 * @param identity signing identity (i=) or null
+	 * @return the checked data
+	 * @throws Exception if a value is missing or invalid
+	 */
+	private static DkimKeyData createDkimKeyData(final String domain, final String selector, final PrivateKey privateKey, final String identity) throws Exception {
 		if (Utilities.isBlank(domain)) {
 			throw new Exception("DKIM domain may not be empty");
 		} else if (containsHeaderInjectionCharacters(domain)) {
@@ -144,9 +246,16 @@ public class DkimSignedMessage extends MimeMessage {
 			throw new Exception("DKIM key selector may not be empty");
 		} else if (containsHeaderInjectionCharacters(selector)) {
 			throw new Exception("DKIM key selector contains invalid characters");
-		} else if (privateRsaKey == null) {
+		} else if (privateKey == null) {
 			throw new Exception("DKIM private key may not be empty");
-		} else if (identity != null) {
+		}
+
+		final DkimAlgorithm algorithm = DkimAlgorithm.getByKey(privateKey);
+		if (algorithm == null) {
+			throw new Exception("DKIM private key type '" + privateKey.getAlgorithm() + "' is not supported, only RSA and Ed25519 are allowed");
+		}
+
+		if (identity != null) {
 			// RFC 6376: the identity must be in the signing domain or one of its subdomains
 			final int atIndex = identity.lastIndexOf('@');
 			if (atIndex < 0) {
@@ -159,25 +268,7 @@ public class DkimSignedMessage extends MimeMessage {
 			}
 		}
 
-		this.domain = domain;
-		this.selector = selector;
-		this.privateRsaKey = privateRsaKey;
-		this.identity = identity;
-	}
-
-	/**
-	 * Sets the data for the DKIM signature and returns this object for method chaining.
-	 *
-	 * @param newDomain signing domain (d=)
-	 * @param newSelector key selector (s=)
-	 * @param newPrivateRsaKey RSA private key matching the public key in DNS
-	 * @param newIdentity signing identity (i=) or null
-	 * @return this object
-	 * @throws Exception if a value is missing or invalid
-	 */
-	public DkimSignedMessage withDkimKeyData(final String newDomain, final String newSelector, final RSAPrivateKey newPrivateRsaKey, final String newIdentity) throws Exception {
-		setDkimKeyData(newDomain, newSelector, newPrivateRsaKey, newIdentity);
-		return this;
+		return new DkimKeyData(domain, selector, privateKey, algorithm, identity);
 	}
 
 	/**
@@ -232,7 +323,7 @@ public class DkimSignedMessage extends MimeMessage {
 	}
 
 	/**
-	 * Writes the message with a DKIM signature as first header, if DKIM key data is set.
+	 * Writes the message with its DKIM signatures as first headers, if DKIM key data is set.
 	 * The headers in the ignore list are neither written nor signed.
 	 *
 	 * @param outputStream the stream for the message data
@@ -242,7 +333,7 @@ public class DkimSignedMessage extends MimeMessage {
 	 */
 	@Override
 	public void writeTo(final OutputStream outputStream, final String[] ignoreList) throws IOException, MessagingException {
-		if (privateRsaKey != null) {
+		if (!dkimKeyDataList.isEmpty()) {
 			if (!saved) {
 				saveChanges();
 			}
@@ -259,9 +350,18 @@ public class DkimSignedMessage extends MimeMessage {
 			// Exactly the header lines, which are written, are signed. Headers in the ignoreList (e.g. "Bcc") are neither written nor signed.
 			final List<String> headerLines = Collections.list(getNonMatchingHeaderLines(ignoreList));
 
-			// Write dkim signature
-			outputStream.write(createDkimSignature(headerLines, encodedMessageBodyText).getBytes(StandardCharsets.UTF_8));
-			outputStream.write("\r\n".getBytes(StandardCharsets.UTF_8));
+			// All signatures are created before anything is written, so a failure does not leave an incomplete message
+			final String bodyHash = createBodyHash(encodedMessageBodyText);
+			final List<String> dkimSignatures = new ArrayList<>();
+			for (final DkimKeyData dkimKeyData : dkimKeyDataList) {
+				dkimSignatures.add(createDkimSignature(dkimKeyData, headerLines, bodyHash));
+			}
+
+			// Write dkim signatures
+			for (final String dkimSignature : dkimSignatures) {
+				outputStream.write(dkimSignature.getBytes(StandardCharsets.UTF_8));
+				outputStream.write("\r\n".getBytes(StandardCharsets.UTF_8));
+			}
 
 			// Write other headers
 			for (final String headerLine : headerLines) {
@@ -303,25 +403,44 @@ public class DkimSignedMessage extends MimeMessage {
 	}
 
 	/**
-	 * Creates the complete DKIM-Signature header line (without trailing CRLF).
+	 * Creates the hash of the canonicalized body (bh=), which is the same for all signatures.
 	 *
-	 * @param headerLines the header lines, which are written
 	 * @param encodedMessageBody the encoded body as ISO-8859-1 text (one character per byte)
+	 * @return the base64 encoded SHA-256 hash
+	 * @throws MessagingException if SHA-256 is not available
+	 */
+	private String createBodyHash(final String encodedMessageBody) throws MessagingException {
+		final MessageDigest bodyHashingMessageDigest;
+		try {
+			bodyHashingMessageDigest = MessageDigest.getInstance("SHA-256");
+		} catch (final NoSuchAlgorithmException e) {
+			throw new MessagingException("Unknown hashing algorithm: SHA-256", e);
+		}
+		final String canonicalBody = DkimUtilities.canonicalizeBody(useRelaxedBodyCanonicalization, encodedMessageBody);
+		return Base64.getEncoder().encodeToString(bodyHashingMessageDigest.digest(canonicalBody.getBytes(StandardCharsets.ISO_8859_1)));
+	}
+
+	/**
+	 * Creates a complete DKIM-Signature header line (without trailing CRLF).
+	 *
+	 * @param dkimKeyData signing domain, selector, private key and identity
+	 * @param headerLines the header lines, which are written
+	 * @param bodyHash the base64 encoded hash of the canonicalized body
 	 * @return the DKIM-Signature header line
 	 * @throws MessagingException if the "From" header is missing or signing fails
 	 */
-	private String createDkimSignature(final List<String> headerLines, final String encodedMessageBody) throws MessagingException {
+	private String createDkimSignature(final DkimKeyData dkimKeyData, final List<String> headerLines, final String bodyHash) throws MessagingException {
 		final Date sentDate = getSentDate();
 
 		final Map<String, String> signatureData = new LinkedHashMap<>();
 		signatureData.put("v", "1");
-		signatureData.put("a", DkimUtilities.ALLOWED_DKIM_SIGNATURE_ALGORITHM_CODE);
+		signatureData.put("a", dkimKeyData.algorithm.getCode());
 		signatureData.put("c", (useRelaxedHeaderCanonicalization ? DkimUtilities.DKIM_SERIALIZATION_RELAXED_CODE : DkimUtilities.DKIM_SERIALIZATION_SIMPLE_CODE) + "/" + (useRelaxedBodyCanonicalization ? DkimUtilities.DKIM_SERIALIZATION_RELAXED_CODE : DkimUtilities.DKIM_SERIALIZATION_SIMPLE_CODE));
-		signatureData.put("d", domain);
-		signatureData.put("s", selector);
+		signatureData.put("d", dkimKeyData.domain);
+		signatureData.put("s", dkimKeyData.selector);
 		signatureData.put("t", Long.toString((sentDate == null ? System.currentTimeMillis() : sentDate.getTime()) / 1000L));
-		if (identity != null) {
-			signatureData.put("i", DkimUtilities.encodeDkimQuotedPrintable(identity));
+		if (dkimKeyData.identity != null) {
+			signatureData.put("i", DkimUtilities.encodeDkimQuotedPrintable(dkimKeyData.identity));
 		}
 
 		boolean fromHeaderIsIncluded = false;
@@ -353,36 +472,19 @@ public class DkimSignedMessage extends MimeMessage {
 			serializedHeaderData.append("\r\n");
 		}
 
-		MessageDigest bodyHashingMessageDigest;
-		try {
-			bodyHashingMessageDigest = MessageDigest.getInstance("SHA-256");
-		} catch (final NoSuchAlgorithmException e) {
-			throw new MessagingException("Unknown hashing algorithm: SHA-256", e);
-		}
-		final String canonicalBody = DkimUtilities.canonicalizeBody(useRelaxedBodyCanonicalization, encodedMessageBody);
-		final byte[] bodyHashBytes = bodyHashingMessageDigest.digest(canonicalBody.getBytes(StandardCharsets.ISO_8859_1));
-		final String bodyHashBase64String = Base64.getEncoder().encodeToString(bodyHashBytes);
-		signatureData.put("bh", bodyHashBase64String);
+		signatureData.put("bh", bodyHash);
 
 		signatureData.put("h", DkimUtilities.serializeHeaderNames(headerNames, 3, MAXIMUM_MESSAGE_HEADER_LENGTH));
 
 		final String serializedSignature = serializeDkimSignatureData(signatureData, DkimUtilities.DKIM_SIGNATURE_HEADER_NAME.length() + 2, MAXIMUM_MESSAGE_HEADER_LENGTH);
 		serializedHeaderData.append(DkimUtilities.canonicalizeHeader(useRelaxedHeaderCanonicalization, DkimUtilities.DKIM_SIGNATURE_HEADER_NAME, serializedSignature));
 
-		Signature signature;
+		final byte[] signatureBytes;
 		try {
-			signature = Signature.getInstance(DkimUtilities.SIGNATURE_ALGORITHM_NAME);
-			signature.initSign(privateRsaKey);
-		} catch (final NoSuchAlgorithmException e) {
-			throw new MessagingException("Unknown signing algorithm SHA256withRSA", e);
+			signatureBytes = dkimKeyData.algorithm.sign(dkimKeyData.privateKey, serializedHeaderData.toString());
 		} catch (final InvalidKeyException e) {
 			throw new MessagingException("Invalid private key", e);
-		}
-		byte[] signatureBytes;
-		try {
-			signature.update(serializedHeaderData.toString().getBytes(StandardCharsets.UTF_8));
-			signatureBytes = signature.sign();
-		} catch (final SignatureException e) {
+		} catch (final GeneralSecurityException e) {
 			throw new MessagingException("Failed to create signature", e);
 		}
 		final String signatureBase64String = Base64.getEncoder().encodeToString(signatureBytes);
